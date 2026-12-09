@@ -433,6 +433,19 @@ def model_metrics(model_id: int | None = None):
             (record["training_run_id"],),
         ).fetchone()
         metadata = run["split_metadata"] or {}
+        observed = conn.execute(
+            """SELECT count(*) AS total,
+                      count(o.pm25) AS known,
+                      count(o.pm25) FILTER (WHERE r.validated_at IS NOT NULL) AS confirmed,
+                      avg(abs(r.pm25_predicted-o.pm25)) AS mae,
+                      sqrt(avg(power(r.pm25_predicted-o.pm25,2))) AS rmse,
+                      avg(r.pm25_predicted-o.pm25) AS bias
+               FROM prediction_runs p
+               JOIN prediction_results r ON r.prediction_run_id=p.id
+               LEFT JOIN observations o ON o.observed_at=r.target_at
+               WHERE p.model_id=%s AND r.horizon=%s""",
+            (record["id"], HORIZON_HOURS),
+        ).fetchone()
 
         return {
             "station": "Wanliu",
@@ -448,6 +461,7 @@ def model_metrics(model_id: int | None = None):
             "baseline_metrics": metadata.get("baseline_metrics", {}),
             "comparison": metadata.get("comparison"),
             "split": metadata,
+            "observed_performance": observed,
         }
 
 

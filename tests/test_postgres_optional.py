@@ -44,7 +44,7 @@ def test_import_review_and_automatic_actual(monkeypatch):
             quality.upload_csv(conn,target_csv.getvalue().encode(),'target.csv')
             assert conn.execute('SELECT pm25_actual FROM prediction_history WHERE id=%s',(pred,)).fetchone()['pm25_actual']==45
             from contextlib import contextmanager
-            from src.api import confirm_prediction
+            from src.api import confirm_prediction, model_metrics
             from src.schemas import ResultConfirmation
             from fastapi import HTTPException
             @contextmanager
@@ -54,6 +54,9 @@ def test_import_review_and_automatic_actual(monkeypatch):
             assert confirm_prediction(pred, ResultConfirmation(pm25=47, expected_pm25=45))['observed_pm25']==47
             assert conn.execute('SELECT pm25_actual FROM prediction_history WHERE id=%s',(pred,)).fetchone()['pm25_actual']==47
             assert conn.execute('SELECT pm25_predicted FROM prediction_results WHERE prediction_run_id=%s',(pred,)).fetchone()['pm25_predicted']==50
+            observed=model_metrics(model)['observed_performance']
+            assert observed['total']==observed['known']==observed['confirmed']==1
+            assert float(observed['mae'])==float(observed['rmse'])==float(observed['bias'])==3
             with pytest.raises(HTTPException) as exc:
                 confirm_prediction(pred, ResultConfirmation(pm25=48, expected_pm25=45))
             assert exc.value.status_code==409

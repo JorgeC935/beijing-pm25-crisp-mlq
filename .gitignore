@@ -219,9 +219,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Datos originales y procesados
-data/raw/
-data/processed/
+
 
 # Archivos del entorno local
 .env

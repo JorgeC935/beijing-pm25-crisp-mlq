@@ -284,7 +284,18 @@ function renderMetrics() {
     details.append(item);
   }
   const selection = $("selection-details");
-  selection.replaceChildren(element('h3','Configuración seleccionada'));
+  selection.replaceChildren();
+  const observed=metricData.observed_performance;
+  if(observed){
+    const summary=element('div',undefined,'selected-config');
+    summary.append(element('h3','Rendimiento de predicciones registradas'),element('p','Resultados observados de esta versión; incluye los aún no confirmados. Separado de la evaluación histórica.','help-text'));
+    const grid=element('div',undefined,'detail-grid');
+    for(const [label,value] of [['Pronósticos',count(observed.total)],['Con resultado real',count(observed.known)],['Confirmados',count(observed.confirmed)],['MAE (µg/m³)',fmt(observed.mae)],['RMSE (µg/m³)',fmt(observed.rmse)],['Sesgo IA − real (µg/m³)',fmt(observed.bias)]]){
+      const item=element('div');item.append(element('small',label),element('strong',value));grid.append(item);
+    }
+    summary.append(grid);selection.append(summary);
+  }
+  selection.append(element('h3','Configuración seleccionada'));
   const config = element('div',undefined,'selected-config');
   config.append(element('strong',metricData.model_name),element('p',`${metricData.feature_count} características · ${imputationLabel(split.imputation)}`));
   const parameters = element('div',undefined,'detail-grid');
@@ -292,6 +303,7 @@ function renderMetrics() {
     const item=element('div');item.append(element('small',key),element('strong',String(value)));parameters.append(item);
   }
   config.append(parameters);
+  if(split.feature_method) config.append(element('p', `Selección: ${split.feature_method==='permutation'?'Importancia por permutación':'Grupos de características'}`,'help-text'));
   const groups=[['Mediciones actuales',/^(?!.*(?:_lag_|_mean_|_std_|_sin$|_cos$))/],['Rezagos',/_lag_/],['Estadísticas móviles',/_(mean|std)_/],['Calendario',/_(sin|cos)$/]];
   for (const [label,pattern] of groups) {
     const features=(metricData.feature_columns??[]).filter(f=>pattern.test(f));
@@ -300,14 +312,22 @@ function renderMetrics() {
     for (const name of features) section.append(element('span',name,'feature-chip'));
     config.append(section);
   }
-  selection.append(config,element('h3','Configuraciones evaluadas'),element('p','MAE promedio de dos bloques temporales. Menor es mejor. Búsqueda por etapas.','help-text'));
+  selection.append(config);
+  if(split.feature_importance?.length){
+    selection.append(element('h3','Importancia por permutación'),element('p','Incremento medio del MAE al desordenar cada variable (µg/m³). Calculado con el ganador de la rejilla, 32 variables y mediana, en un bloque interno del ajuste. No equivale a causalidad.','help-text'));
+    const rank=element('table');const head=element('tr');
+    for(const title of ['Variable','Incremento MAE','Desv. estándar','Seleccionada'])head.append(element('th',title));rank.append(head);
+    for(const item of split.feature_importance){const tr=element('tr');for(const v of [item.feature,fmt(item.mean,3),fmt(item.std,3),(metricData.feature_columns??[]).includes(item.feature)?'Sí':'No'])tr.append(element('td',v));rank.append(tr);}
+    const box=element('div',undefined,'table-scroll selection-table');box.append(rank);selection.append(box);
+  }
+  selection.append(element('h3','Configuraciones evaluadas'),element('p',`MAE promedio de dos bloques temporales. Menor es mejor. ${split.grid_trials?`${split.grid_trials} combinaciones de rejilla; después selección de variables e imputación.`:'Búsqueda por etapas.'}`,'help-text'));
   const table=element('table');const header=element('tr');
-  for(const title of ['Algoritmo','Hiperparámetros','Variables','Imputación','Bloque 1','Bloque 2','MAE medio'])header.append(element('th',title));table.append(header);
+  for(const title of ['Algoritmo','Hiperparámetros','Variables / método','Imputación','Bloque 1','Bloque 2','MAE medio'])header.append(element('th',title));table.append(header);
   const trials=[...(split.selection_trials??[])].sort((a,b)=>a.mae-b.mae);
   trials.forEach((trial,i)=>{
     const tr=element('tr');if(i===0)tr.className='winning-trial';
     const algorithm=trial.algorithm+(i===0?' · seleccionado':'');
-    for(const v of [algorithm,Object.entries(trial.parameters).map(([k,v])=>`${k}: ${v}`).join(' · '),String(trial.feature_columns.length),imputationLabel(trial.imputation),fmt(trial.fold_mae?.[0]),fmt(trial.fold_mae?.[1]),fmt(trial.mae)])tr.append(element('td',v));
+    for(const v of [algorithm,Object.entries(trial.parameters).map(([k,v])=>`${k}: ${v}`).join(' · '),`${trial.feature_columns.length}${trial.feature_method==='permutation'?' · Permutación':trial.feature_method==='groups'?' · Grupos':''}`,imputationLabel(trial.imputation),fmt(trial.fold_mae?.[0]),fmt(trial.fold_mae?.[1]),fmt(trial.mae)])tr.append(element('td',v));
     table.append(tr);
   });
   const wrap=element('div',undefined,'table-scroll selection-table');wrap.append(table);selection.append(wrap);

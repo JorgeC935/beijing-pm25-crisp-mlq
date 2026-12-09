@@ -6,7 +6,7 @@ import pytest
 from src.preprocessing import FEATURE_COLUMNS, build_features, prepare_supervised, prediction_features
 from src.data_import import classify_row, validate_row, read_rows, FIELDS
 from src.train_model import calculate_metrics, train, split_data, split_initial
-from src.model_selection import temporal_folds
+from src.model_selection import temporal_folds, CONFIGS, create_pipeline
 
 
 def make_data(n=600):
@@ -93,7 +93,10 @@ def test_selection_and_retraining():
     frozen=original.loc[original.split=='test'].copy()
     candidate,origins,metrics,next_meta,comparison=train(data,active,meta,meta['training_target_end'],frozen)
     assert next_meta['new_training_examples']>0 and next_meta['manual_training_examples']>0
-    assert len(next_meta['selection_trials'])>=10
+    assert len(next_meta['selection_trials'])>=33
+    assert next_meta['grid_trials']==26
+    assert len(next_meta['feature_importance'])==32
+    assert len([t for t in next_meta['selection_trials'] if t['stage']=='features' and t['feature_method']=='permutation'])==3
     assert len(next_meta['feature_columns']) in (12,18,24,32)
     assert metrics[0]['sample_count']==len(frozen)
     assert comparison['incumbent']['sample_count']==len(frozen)
@@ -113,3 +116,12 @@ def test_manual_observation_and_confirmation():
     for value in (-1, float('inf'), float('nan')):
         with pytest.raises(ValidationError):
             ResultConfirmation(pm25=value, expected_pm25=45)
+
+
+def test_grid_and_wind_optional():
+    assert len(CONFIGS)==26
+    assert len({(a,tuple(sorted(p.items()))) for a,p in CONFIGS})==26
+    rows=prepare_supervised(make_data(100))
+    model=create_pipeline('Ridge',{'alpha':1.0},['pm25_t','pm25_lag_1'])
+    model.fit(rows[FEATURE_COLUMNS],rows.target)
+    assert np.isfinite(model.predict(rows[FEATURE_COLUMNS])).all()
