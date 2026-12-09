@@ -1,0 +1,19 @@
+digraph G {
+ graph [rankdir=LR,bgcolor="white",label="WANLIU AIR FORECAST V2 — PostgreSQL / 9 tablas + vista",labelloc=t,fontsize=22,fontname="Arial",pad=.3,nodesep=.4,ranksep=.55];
+ node [shape=record,style=filled,fillcolor="#eef5f8",color="#27677c",fontname="Arial",fontsize=10]; edge [fontname="Arial",fontsize=9,color="#526a7b"];
+ data_uploads [label="{data_uploads|PK id|filename, kind, row_count|first_time, last_time|summary JSONB, uploaded_at}"];
+ import_issues [label="{import_issues|PK id, FK upload_id|row_number, kind|raw, errors, missing, existing|status, resolution}",fillcolor="#fff2db"];
+ observations [label="{observations|PK id, UQ observed_at|pm25, pm10, so2, no2, co, o3|temp, pres, dewp, rain, wd, wspm|source, is_simulated, FK upload_id|created_at}"];
+ training_runs [label="{training_runs|PK id, kind, mode, status|parameters, split_metadata|observation_count, new_observation_count|error_message, started_at, finished_at}"];
+ processed_observations [label="{processed_observations|PK/FK training_run_id|PK/FK observation_id|features, target, split}"];
+ models [label="{models|PK id, FK/UQ training_run_id|version, algorithm, artifact_path|feature_columns, is_active, is_demo|horizon_hours, training_target_end, created_at}"];
+ model_metrics [label="{model_metrics|PK/FK model_id|PK evaluation_set, scope|PK horizon_start, horizon_end|mae, rmse, r2, sample_count}"];
+ prediction_runs [label="{prediction_runs|PK id, FK observation_id|FK model_id, input_data, created_at}",fillcolor="#e1f2ea"];
+ prediction_results [label="{prediction_results|PK/FK prediction_run_id|PK horizon, target_at|pm25_predicted, validated_at}",fillcolor="#e1f2ea"];
+ prediction_history [label="{prediction_history (vista)|id, input_data, observed_at, target_at|pm25_predicted, pm25_actual|actual_is_simulated, absolute_error|validated_at}",style="dashed,filled",fillcolor="#f3f3f3"];
+ data_uploads -> observations [label="0..1 / N"]; data_uploads -> import_issues [label="1 / N"];
+ observations -> processed_observations [label="1 / N"]; training_runs -> processed_observations [label="1 / N"];
+ training_runs -> models [label="1 / 0..1"]; models -> model_metrics [label="1 / N"];
+ observations -> prediction_runs [label="1 / N"]; models -> prediction_runs [label="1 / N"];
+ prediction_runs -> prediction_results [label="1 / N"]; prediction_results -> prediction_history [style=dashed]; observations -> prediction_history [style=dashed,label="target_at = observed_at"];
+}

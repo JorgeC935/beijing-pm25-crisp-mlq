@@ -1,156 +1,110 @@
-# Wanliu Air Forecast
+# Wanliu Air Forecast V2 — PM2.5 a +6 horas
 
-Aplicación académica para estimar el PM2.5 de la estación Wanliu exactamente **6 horas después** de registrar una medición.
+Prototipo académico de regresión supervisada para la estación Wanliu (Beijing). FastAPI, PostgreSQL, scikit-learn y cliente HTML/CSS/JS. Las mediciones manuales se aceptan como observaciones declaradas por el usuario; el sistema no verifica su origen físico. Los datos ficticios de una demostración no constituyen mediciones auténticas. No se conecta a sensores reales ni constituye un sistema de alertas.
 
-## Requisitos
+## 1. Instalación (Windows PowerShell)
 
-- Python 3.13
-- PostgreSQL 15 o compatible
-- Git y navegador web
-- Windows PowerShell (los comandos siguientes están escritos para Windows)
-
-## 1. Instalar dependencias
+Requisitos: Python compatible con `requirements_api.txt` (el proyecto anterior usó 3.13), PostgreSQL 15, rol `beijing_app`. Si ya tienes el entorno virtual del proyecto anterior, reutilízalo.
 
 ```powershell
-git clone https://github.com/JorgeC935/beijing-pm25-crisp-mlq.git
-cd beijing-pm25-crisp-mlq
 python -m venv .venv
+Set-ExecutionPolicy -Scope Process RemoteSigned
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements_api.txt
-```
-
-Si PowerShell bloquea la activación:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
-
-Para abrir y ejecutar los notebooks de investigación, instala también:
-
-```powershell
-python -m pip install -r requirements.txt
-```
-
-## 2. Preparar PostgreSQL
-
-### Base de datos nueva
-
-Conéctate como administrador `postgres`:
-
-```powershell
-$psql = "C:\Program Files\PostgreSQL\15\bin\psql.exe"
-& $psql -h 127.0.0.1 -U postgres -d postgres -W
-```
-
-En `psql`:
-
-```sql
-CREATE ROLE beijing_app LOGIN;
-\password beijing_app
-CREATE DATABASE wanliu_pm25_6h OWNER beijing_app;
-\q
-```
-
-Si el usuario o la base ya existen, no repitas sus instrucciones.
-
-Desde la raíz del proyecto, crea las tablas:
-
-```powershell
-& $psql -h 127.0.0.1 -U beijing_app -d wanliu_pm25_6h -W -v ON_ERROR_STOP=1 -f ".\database\schema.sql"
-```
-
-Si tienes una base anterior de 24 horas (`wanliu_pm25`), consérvala como respaldo. No ejecutes la migración sobre `wanliu_pm25_6h` recién creada. Si ya existe esta última y tiene el esquema de seis horas, no repitas la creación ni la importación.
-
-## 3. Ejecutar la aplicación
-
-Abre dos terminales desde la carpeta del proyecto.
-
-**Terminal 1 — API REST:**
-
-Copia `.env.example` a `.env` si todavía no existe, y escribe tu contraseña local en `.env`. No subas este archivo a GitHub.
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-notepad .env
-```
-
-En una terminal nueva:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-python -m uvicorn src.api:app --reload --port 8000 --env-file .env
-```
-
-Alternativamente, puedes usar variables de entorno temporales (sin `.env`):
-
-```powershell
-$env:BEIJING_DB_NAME = "wanliu_pm25_6h"
-$env:BEIJING_DB_PASSWORD = Read-Host "Contraseña de beijing_app"
-python -m uvicorn src.api:app --reload --port 8000
-```
-
-Estas variables se pierden al cerrar PowerShell y tienen prioridad sobre el archivo `.env`.
-
-Swagger: http://127.0.0.1:8000/docs
-
-**Terminal 2 — interfaz web:**
-
-```powershell
-python -m http.server 5500 --directory frontend
-```
-
-Abre http://127.0.0.1:5500. Mantén ambas terminales abiertas.
-
-## 4. Entrenamiento inicial
-
-1. Abre la pestaña **Entrenamiento**.
-2. Si PostgreSQL ya contiene el histórico de Wanliu, pulsa **Entrenar con histórico disponible**.
-3. Si la base está vacía, selecciona el archivo `PRSA_Data_Wanliu_20130301-20170228.csv` y pulsa **Importar CSV y entrenar**.
-4. Espera a que finalice el proceso. El modelo y sus métricas quedarán registrados en PostgreSQL y el artefacto se guardará en `models/wanliu_6h/`.
-
-El entrenamiento inicial utiliza solamente el histórico original. Las mediciones simuladas que ya estén guardadas no se mezclan en este primer ajuste.
-
-## 5. Uso
-
-- **Pronóstico:** registra una medición individual. El sistema asigna automáticamente la siguiente fecha y hora y devuelve una estimación de PM2.5 a +6 horas.
-- **Métricas:** consulta MAE, RMSE y R² del modelo y compáralos con persistencia.
-- **Historial:** consulta cada medición ingresada y su único pronóstico. La observación posterior y el error aparecen cuando se registra el valor de la fecha objetivo.
-- **Reentrenamiento:** desde una medición nueva, si existe un origen válido seis horas antes, se puede ajustar un candidato desde cero con el mismo histórico de ajuste inicial (entrenamiento + validación) y todos los ejemplos cuyo objetivo nuevo ya se conoce, incluidos los que tienen origen histórico. No se exige un mínimo de 7, 30 ni 37 mediciones. Se compara el candidato, el modelo activo compatible y persistencia sobre una referencia histórica común: parte fija del conjunto de prueba inicial, excluyendo las últimas 30 horas de contexto respecto a la primera medición simulada (6 h de horizonte + 24 h de rezagos). La referencia y sus objetivos no entran al ajuste. La promoción demostrativa requiere MAE menor que el activo y persistencia, y RMSE no superior al activo. Un modelo activo de protocolo anterior no compatible se conserva sin comparación contra él. No se garantiza promoción. La referencia es retrospectiva y se reutiliza en solicitudes sucesivas: no constituye una prueba independiente del rendimiento futuro ni una validación con datos ambientales reales. Todos los candidatos con datos simulados se identifican como demostrativos.
-
-La interfaz no importa CSV de mediciones simuladas. El único CSV que se carga desde ella es el dataset histórico del entrenamiento inicial.
-
-## 6. Notebooks
-
-Los notebooks `01`, `02` y `03` documentan la exploración, preparación y modelado inicial. El notebook `04_Modelado_Wanliu_PM25_6h.ipynb` contiene la experimentación del objetivo a seis horas, comparación de modelos y búsqueda de hiperparámetros.
-
-La API utiliza las 32 características y los hiperparámetros seleccionados en el notebook 04. No es necesario ejecutar Jupyter para utilizar la aplicación.
-
-## 7. Endpoints principales
-
-| Método | Ruta | Función |
-|---|---|---|
-| GET | `/state` | Estado del sistema y siguiente hora |
-| POST | `/train-initial` | Importar histórico si hace falta y entrenar |
-| POST | `/predict` | Registrar medición y pronosticar a +6 h |
-| GET | `/predictions` | Historial de pronósticos a +6 h |
-| GET | `/metrics` | Métricas del modelo |
-| POST | `/retrain` | Entrenar y evaluar un candidato |
-| GET | `/models` | Versiones de modelos de seis horas |
-
-## 8. Pruebas
-
-Con el entorno virtual activo:
-
-```powershell
-python -m compileall -q src tests
 python -m pytest -q
 ```
 
-## Solución de problemas
+Si `.venv` ya existe, no necesitas recrearla. Crea una base nueva (solo una vez):
 
-- Si falta `BEIJING_DB_PASSWORD`, verifica el archivo `.env` y el argumento `--env-file .env`, o define la variable en la misma terminal donde ejecutas Uvicorn.
-- Si aparece un error por `horizon_hours` o `processed_observations.target`, verifica que la API apunta a `wanliu_pm25_6h`, no a la base anterior. No ejecutes una migración sin revisar primero el esquema.
-- Si la interfaz no conecta, comprueba el puerto de Uvicorn y selecciona el mismo en la parte superior.
-- Si falta el archivo del modelo activo, revisa el registro en PostgreSQL y `models/wanliu_6h/`.
+```powershell
+$psql = 'C:\Program Files\PostgreSQL\15\bin\psql.exe'
+& $psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE wanliu_pm25_v2_test OWNER beijing_app;"
+& $psql -U beijing_app -d wanliu_pm25_v2_test -v ON_ERROR_STOP=1 -f database/schema.sql
+& $psql -U beijing_app -d wanliu_pm25_v2_test -c '\dt'
+```
 
-Proyecto académico. Utiliza datos históricos y mediciones simuladas; no es un sistema conectado a sensores ambientales en tiempo real.
+Si la base ya existe, omite CREATE DATABASE; el esquema debe ser V2. No uses `migrate_to_6h.sql` (es de la versión anterior). No ejecutes sobre las bases anteriores. Copia `.env.example` a `.env` SOLO si no tienes `.env`; si ya existe edítalo. Configuración:
+
+```dotenv
+BEIJING_DB_HOST=127.0.0.1
+BEIJING_DB_PORT=5432
+BEIJING_DB_NAME=wanliu_pm25_v2_test
+BEIJING_DB_USER=beijing_app
+BEIJING_DB_PASSWORD=TU_CONTRASEÑA_DEL_ROL
+```
+
+No publiques `.env`. Antes de arrancar la API limpia posibles variables antiguas de la terminal:
+
+```powershell
+Get-ChildItem Env:BEIJING_DB_* | Remove-Item
+python -m uvicorn src.api:app --reload --port 8000 --env-file .env
+```
+
+En otra PowerShell, desde la raíz:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m http.server 5500 --directory frontend
+```
+
+UI: http://127.0.0.1:5500/ · Swagger: http://127.0.0.1:8000/docs · estado: http://127.0.0.1:8000/state.
+
+## 2. Carga y demostración
+
+Los CSV incluidos en el ZIP están en `data/raw/`. Git ignora esta carpeta. Para regenerarlos desde el original UCI:
+
+```powershell
+python scripts/split_dataset.py "RUTA_AL_CSV_ORIGINAL"
+```
+
+1. Datos > cargar `Wanliu_01_Inicial.csv` (21.038 horas). 3.732 filas contienen faltantes; no son necesariamente inválidas. Elegir revisión automática o manual. Resolver todas las pendientes.
+2. Entrenamiento > Entrenar modelo inicial. Revisar Métricas: algoritmo, hiperparámetros, características, imputación, tabla de configuraciones y referencia.
+3. Datos > cargar `Wanliu_02_Ampliacion.csv` (10.520 horas). Revisar incidencias y comprobar el total acumulado 31.558.
+4. Cargar `Wanliu_04_Prueba_Duplicados_Invalidos.csv` (5 filas: dos duplicadas exactas, dos inválidas de fecha/estación y un conflicto de PM2.5). La resolución automática descarta las inválidas no reparables y conserva la medición existente cuando hay contradicción. Para mostrar la revisión manual, seleccionar el conflicto y conservar el existente. No aceptar el PM2.5 alterado (9999) como dato auténtico. El total no debe aumentar.
+5. Reentrenar. Consultar la comparación de candidato, activo y persistencia. La promoción es condicional.
+6. Cargar `Wanliu_03_Ampliacion.csv` (3.506 horas), resolver faltantes. Total 35.064. Reentrenar.
+7. Pronóstico: registrar siete observaciones manuales consecutivas. La primera genera una predicción para seis horas después; la séptima completa automáticamente su resultado real en Historial. En Detalle se puede confirmar el resultado observado o corregir el PM2.5 de la observación objetivo existente. El pronóstico y su entrada original no cambian. No se crea una segunda copia del valor ni se inventan observaciones futuras. Volver a reentrenar: revisar ejemplos con mediciones manuales y la nueva versión.
+
+## 3. Reglas de importación y revisión
+
+`observations` contiene las mediciones aceptadas. `import_issues` conserva únicamente incidencias con sus datos originales y decisiones. Se validan estación, fecha, valores numéricos finitos, contaminantes no negativos, presión positiva y dirección del viento. Los valores nulos permitidos permanecen nulos. Duplicados exactos se descartan y cuentan. Misma hora con valores distintos es conflicto; se permite conservar el existente o reemplazarlo explícitamente. Autoresolver normaliza formatos, conserva nulos, convierte valores de medición inválidos en nulos si la fila es recuperable (sin inventar mediciones), descarta fechas/estaciones inválidas y conserva valores existentes ante contradicciones. Si los datos solo completan faltantes no contradictorios de un registro no simulado, los puede completar. No se entrenan incidencias pendientes. La revisión se pagina de 10 en 10. Las categorías del resumen describen la detección original; insertadas/actualizadas/descartadas describen su resolución.
+
+## 4. Código y justificación
+
+- `data_import.py`: `read_rows`, `validate_row`, `classify_row`. Normaliza y clasifica cada fila.
+- `data_quality.py`: `upload_csv`, `resolve_issue`, `upload_summary`. Inserta o revisa las filas, mantiene conteos y trazabilidad.
+- `database.py`: conexión, consultas, artefactos y registro de ejecuciones.
+- `preprocessing.py`: `build_features`, `prepare_supervised`, `prediction_features`. Reconstruye el eje horario con huecos como nulos; los rezagos son 1/2/3/6/12/24 horas reales. Rolling de 6/12/24 horas con media y desviación, 8 componentes cíclicos de calendario; 12 mediciones actuales. El objetivo es PM2.5 observado a t+6; los objetivos y PM2.5 de origen desconocidos no se inventan. El eje horario impide tratar seis filas como seis horas si faltan registros.
+- `model_selection.py`: `temporal_folds`, `create_pipeline`, `select_model`. Primero compara dos configuraciones por algoritmo (Ridge, Random Forest, HistGradientBoosting) con 32 características y mediana. Después prueba grupos de 12/18/24 características para el ganador y compara media frente a mediana; si el ganador es HGB, prueba manejo nativo de faltantes. Búsqueda por etapas acotada, no exhaustiva. Dos bloques temporales progresivos; el ajuste de cada bloque de búsqueda usa como máximo 6.000 ejemplos distribuidos en su intervalo pasado para limitar el costo. El ajuste definitivo utiliza todos los ejemplos de ajuste. Los transformadores se ajustan dentro de cada fold. Moda para dirección de viento, One-Hot Encoding; Ridge añade escalado porque sus coeficientes están regularizados. Los resultados se ordenan por MAE medio de validación. Los hiperparámetros seleccionados cambian si la búsqueda encuentra una configuración mejor.
+- `train_model.py`: `split_initial`, `split_data`, `train`, `evaluate`. Relee y reprocesa todas las observaciones aceptadas desde PostgreSQL en cada ejecución. Se conserva una referencia inicial congelada, aproximadamente del último 15% del primer histórico (excluye últimas 30 horas), con separación de 24 h alrededor de la referencia para que no entre en las ventanas de ajuste. Se excluyen los objetivos que cruzan límites temporales. Las versiones se comparan sobre la misma referencia y persistencia; candidato se activa solo si mejora MAE frente a ambos y no empeora RMSE frente al activo. La referencia reutilizada NO es una nueva prueba prospectiva independiente. Se registran las configuraciones exploradas, métricas y ejemplos procesados por ejecución.
+- `prediction.py`: `forecast`. Utiliza el pipeline y las columnas seleccionadas, pronostica a +6 h. `api.py`: endpoints, coordinación, almacenamiento del modelo y registro de predicciones. `prediction_history` es una vista PostgreSQL que expone IA y PM2.5 real por coincidencia exacta de hora; mientras no exista el dato, es NULL. La confirmación humana marca el historial y una corrección actualiza la observación cruda existente; las métricas de ejecuciones previas conservan su referencia congelada. El entrenamiento usa las mediciones crudas aceptadas; no se copia el pronóstico de IA como etiqueta.
+
+### CRISP-ML(Q)
+Comprensión del negocio y datos: pronóstico a +6 h y dataset Wanliu. Ingeniería de datos: validación, importación, nulos, características. Ingeniería del modelo: selección de algoritmos e hiperparámetros. Evaluación: MAE/RMSE/R², persistencia, controles temporales. Despliegue: API/Swagger/UI/PostgreSQL. Monitoreo y mantenimiento: historial, cargas sucesivas y reentrenamiento versionado. Q: asegurar calidad de datos y evaluación en cada fase.
+
+## 5. Vaciar para otra demostración
+
+Detén Uvicorn con Ctrl+C. No borres la base anterior. El script comprueba que `.env` apunte a la base de pruebas y exige escribir BORRAR. No borra los artefactos joblib; sin registros de modelos no se cargan automáticamente. Puedes conservarlos o eliminar manualmente solo `models/wanliu_v2` si no los necesitas.
+
+```powershell
+Set-ExecutionPolicy -Scope Process RemoteSigned
+.\scripts\reset_demo.ps1
+```
+
+## 6. Pruebas y documentación
+
+`python -m pytest -q` ejecuta pruebas unitarias. La prueba PostgreSQL opcional necesita `.env` de V2 y una base vacía; usa una transacción que revierte los cambios al terminar:
+
+```powershell
+$env:WANLIU_TEST_DB='1'
+python -m pytest -q tests/test_postgres_optional.py
+Remove-Item Env:WANLIU_TEST_DB
+```
+
+`docs/diagrama_bd.png` muestra nueve tablas y la vista. `docs/resultados_prueba_local.json` contiene resultados de experimentos con las tres cargas en memoria (no prueba PostgreSQL). Los notebooks anteriores se conservan como investigación histórica de V1; el entrenamiento operativo de V2 está en los scripts. Exportar Swagger con la API iniciada:
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:8000/openapi.json -OutFile swagger.json
+```
+
+Dataset UCI: https://archive.ics.uci.edu/dataset/501/beijingmultisiteairqualitydata (DOI 10.24432/C5RK5G). Los CSV de prueba no son nuevas mediciones reales, sino particiones del histórico y una muestra alterada intencionalmente.

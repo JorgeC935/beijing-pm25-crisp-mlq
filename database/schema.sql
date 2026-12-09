@@ -6,10 +6,11 @@ CREATE TABLE IF NOT EXISTS data_uploads (
     id BIGSERIAL PRIMARY KEY,
     filename TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('historical', 'simulation')),
-    row_count INTEGER NOT NULL CHECK (row_count > 0),
-    first_time TIMESTAMP NOT NULL,
-    last_time TIMESTAMP NOT NULL,
+    row_count INTEGER NOT NULL CHECK (row_count >= 0),
+    first_time TIMESTAMP,
+    last_time TIMESTAMP,
     uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    summary JSONB NOT NULL DEFAULT '{}'::jsonb,
     CHECK (last_time >= first_time)
 );
 
@@ -34,8 +35,8 @@ CREATE TABLE IF NOT EXISTS observations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (date_trunc('hour', observed_at) = observed_at),
     CHECK (
-        (source = 'historical' AND NOT is_simulated) OR
-        (source IN ('manual', 'csv') AND is_simulated AND pm25 IS NOT NULL)
+        (source IN ('historical', 'csv') AND NOT is_simulated) OR
+        (source = 'manual' AND pm25 IS NOT NULL)
     ),
     CHECK (
         (source = 'manual' AND upload_id IS NULL) OR
@@ -120,4 +121,26 @@ CREATE TABLE IF NOT EXISTS prediction_results (
 CREATE INDEX IF NOT EXISTS idx_prediction_results_target
     ON prediction_results (target_at);
 
+CREATE TABLE IF NOT EXISTS import_issues (
+    id BIGSERIAL PRIMARY KEY,
+    upload_id BIGINT NOT NULL REFERENCES data_uploads(id),
+    row_number INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('missing','invalid','duplicate','conflict')),
+    raw JSONB NOT NULL,
+    errors JSONB NOT NULL,
+    missing JSONB NOT NULL,
+    existing JSONB,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','inserted','updated','discarded')),
+    resolution JSONB,
+    UNIQUE(upload_id,row_number)
+);
+CREATE INDEX IF NOT EXISTS idx_import_issues_pending ON import_issues(upload_id,status,id);
+ALTER TABLE prediction_results ADD COLUMN IF NOT EXISTS validated_at TIMESTAMPTZ;
+CREATE OR REPLACE VIEW prediction_history AS
+SELECT p.id, p.input_data, o.observed_at, r.target_at, r.pm25_predicted,
+       t.pm25 AS pm25_actual, t.is_simulated AS actual_is_simulated,
+       abs(t.pm25-r.pm25_predicted) AS absolute_error, r.validated_at
+FROM prediction_runs p JOIN observations o ON o.id=p.observation_id
+JOIN prediction_results r ON r.prediction_run_id=p.id
+LEFT JOIN observations t ON t.observed_at=r.target_at;
 COMMIT;

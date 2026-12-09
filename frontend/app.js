@@ -18,8 +18,6 @@ const fields = [
   ["wd", "Dirección del viento", "NW"],
 ];
 
-const MIN_RETRAIN_MEASUREMENTS = 1;
-
 let state = null;
 let busy = false;
 let modelList = [];
@@ -62,10 +60,14 @@ async function request(path, options = {}) {
   return payload;
 }
 
+let noticeTimer;
 function notify(message, type = "") {
   const notice = $("notice");
+  clearTimeout(noticeTimer);
+  notice.hidden = !message;
   notice.textContent = message;
-  notice.className = "notice" + (type ? ` ${type}` : "");
+  notice.className = "notice" + (type ? ` ${type}` : " working");
+  if (type === "ok") noticeTimer = setTimeout(() => { notice.hidden = true; }, 4500);
 }
 
 function switchTab(id) {
@@ -80,28 +82,16 @@ function switchTab(id) {
 
 function controls() {
   const trained = Boolean(state?.trained);
-  const historical = Number(state?.historical ?? 0);
-  const simulated = Number(state?.simulated ?? 0);
-  const hasFile = Boolean($("historical-file").files.length);
-
-  $("initial-btn").disabled = busy || !state || trained || (historical === 0 && !hasFile);
-  $("retrain-btn").disabled = busy || !trained || simulated < MIN_RETRAIN_MEASUREMENTS;
+  const total = Number(state?.observations ?? 0);
+  const pending = Number(state?.pending_issues ?? 0);
+  $("train-btn").disabled = busy || !state || total < 200 || pending > 0;
   $("obs-fields").disabled = busy || !trained;
   $("port").disabled = busy;
-
-  $("historical-file").disabled = busy || trained || historical > 0;
-  $("historical-file").hidden = historical > 0 || trained;
-  $("initial-help").textContent = trained
-    ? "El modelo de seis horas ya está entrenado."
-    : historical > 0
-      ? "El histórico ya está guardado en PostgreSQL. Se entrenará con esos registros sin volver a importarlos."
-      : "Selecciona el CSV UCI original de Wanliu (35.064 registros).";
-  $("initial-btn").textContent = historical > 0
-    ? "Entrenar con histórico disponible"
-    : "Importar CSV y entrenar";
-  $("retrain-btn").textContent = simulated < MIN_RETRAIN_MEASUREMENTS
-    ? "Registra una medición nueva"
-    : "Reentrenar y comparar modelos";
+  $("historical-file").disabled = busy;
+  $("upload-btn").disabled = busy || !$("historical-file").files.length;
+  $("train-title").textContent = trained ? "Actualizar modelo" : "Entrenamiento inicial";
+  $("initial-help").textContent = pending ? "Resuelve las incidencias de Datos." : total < 200 ? "Carga suficientes observaciones en Datos (mínimo 200 ejemplos válidos)." : "";
+  $("train-btn").textContent = trained ? "Reentrenar modelo" : "Entrenar modelo";
 }
 
 function renderTable(bodyId, rows, emptyMessage, columnCount) {
@@ -129,10 +119,10 @@ function renderTable(bodyId, rows, emptyMessage, columnCount) {
 
 function updateState(nextState) {
   state = nextState;
-  $("connection").textContent = "API + PostgreSQL";
+  $("connection").textContent = "● Conectado · API + PostgreSQL";
   $("connection").classList.add("connected");
-  $("historical-count").textContent = count(state.historical);
-  $("simulated-count").textContent = count(state.simulated);
+  $("historical-count").textContent = count(state.observations);
+  $("manual-count").textContent = count(state.manual);
   $("active-version").textContent = state.version ?? "Sin entrenar";
   $("next-date").textContent = date(state.next_expected_observed_at);
   controls();
@@ -150,6 +140,7 @@ function clearMetrics() {
   $("metric-caption").textContent = "Entrena un modelo para consultar sus métricas.";
   $("metric-improvement").textContent = "";
   $("evaluation-details").replaceChildren();
+  $("selection-details").replaceChildren();
   renderTable("metric-comparison", [], "Sin métricas disponibles.", 5);
 }
 
@@ -162,7 +153,7 @@ async function refreshModels() {
       model.kind === "initial" ? "Inicial" : "Reentrenamiento",
       model.is_active ? "Activo" : "Inactivo",
       count(model.observation_count),
-      model.is_demo ? "Demostración" : "Histórico",
+      model.algorithm ?? "—",
     ]),
     "Sin modelos de seis horas registrados.",
     5,
@@ -174,7 +165,7 @@ async function refreshModels() {
   for (const model of modelList) {
     const option = element(
       "option",
-      `${model.version}${model.is_active ? " · activo" : ""}${model.is_demo ? " · demo" : ""}`,
+      `${model.version}${model.is_active ? " · activo" : ""}`,
     );
     option.value = model.id;
     select.append(option);
@@ -197,7 +188,7 @@ async function loadMetrics() {
   const labels = {
     validation: "Validación histórica",
     test: "Prueba histórica",
-    retrain_validation: metricData.split?.protocol === "fixed_historical_benchmark_v1"
+    retrain_validation: metricData.split?.protocol === "v2_fixed_reference"
       ? "Referencia histórica común (retrospectiva)" : "Evaluación del reentrenamiento",
   };
 
@@ -217,6 +208,8 @@ async function loadMetrics() {
   renderMetrics();
 }
 
+function imputationLabel(value) { return ({median:"Mediana",mean:"Media",native:"Nativa"})[value] ?? "—"; }
+
 function renderMetrics() {
   if (!metricData) return;
   const evaluationSet = $("metric-set").value;
@@ -230,8 +223,8 @@ function renderMetrics() {
   $("global-r2").textContent = fmt(model?.r2, 3);
 
   const caption = [
-    metricData.is_demo ? "Versión de demostración con mediciones simuladas." : "Evaluación histórica.",
-    ...(metricData.split?.protocol === "fixed_historical_benchmark_v1"
+    "Evaluación histórica.",
+    ...(metricData.split?.protocol === "v2_fixed_reference"
       ? ["Comparación retrospectiva; no es una prueba de rendimiento futuro."] : []),
     `${count(model?.sample_count)} ejemplos evaluados.`,
     `${metricData.feature_count} características.`,
@@ -268,10 +261,18 @@ function renderMetrics() {
   const split = metricData.split ?? {};
   const detailItems = [
     ["Protocolo", split.protocol ?? "—"],
+    ["Algoritmo seleccionado", metricData.model_name],
+    ["Imputación numérica", split.imputation ?? "—"],
+    ["Particiones de validación cruzada", count(split.cv_folds)],
+    ["Máximo de filas de ajuste por fold de búsqueda", count(split.cv_max_fit_rows)],
+    ["Ejemplos de CSV", count(split.csv_training_examples)],
+    ["Ejemplos con mediciones manuales", count(split.manual_training_examples)],
+    ["Inicio referencia", date(split.reference_start)],
+    ["Fin referencia", date(split.reference_end)],
     ["Orígenes de entrenamiento", count(split.train_origins)],
     ["Ejemplos nuevos usados en el ajuste", count(split.new_training_examples)],
-    ["Orígenes de validación", count(split.validation_origins)],
-    ["Orígenes de prueba", count(split.test_origins)],
+    ["Ejemplos de referencia común", count(split.test_examples)],
+
     ["Fin del período usado para ajustar", date(split.training_target_end)],
     ["Horizonte", "6 horas"],
   ];
@@ -282,6 +283,34 @@ function renderMetrics() {
     item.append(element("small", label), element("strong", value));
     details.append(item);
   }
+  const selection = $("selection-details");
+  selection.replaceChildren(element('h3','Configuración seleccionada'));
+  const config = element('div',undefined,'selected-config');
+  config.append(element('strong',metricData.model_name),element('p',`${metricData.feature_count} características · ${imputationLabel(split.imputation)}`));
+  const parameters = element('div',undefined,'detail-grid');
+  for (const [key,value] of Object.entries(split.model_parameters ?? {})) {
+    const item=element('div');item.append(element('small',key),element('strong',String(value)));parameters.append(item);
+  }
+  config.append(parameters);
+  const groups=[['Mediciones actuales',/^(?!.*(?:_lag_|_mean_|_std_|_sin$|_cos$))/],['Rezagos',/_lag_/],['Estadísticas móviles',/_(mean|std)_/],['Calendario',/_(sin|cos)$/]];
+  for (const [label,pattern] of groups) {
+    const features=(metricData.feature_columns??[]).filter(f=>pattern.test(f));
+    if(!features.length)continue;
+    const section=element('div',undefined,'feature-group');section.append(element('h4',`${label} (${features.length})`));
+    for (const name of features) section.append(element('span',name,'feature-chip'));
+    config.append(section);
+  }
+  selection.append(config,element('h3','Configuraciones evaluadas'),element('p','MAE promedio de dos bloques temporales. Menor es mejor. Búsqueda por etapas.','help-text'));
+  const table=element('table');const header=element('tr');
+  for(const title of ['Algoritmo','Hiperparámetros','Variables','Imputación','Bloque 1','Bloque 2','MAE medio'])header.append(element('th',title));table.append(header);
+  const trials=[...(split.selection_trials??[])].sort((a,b)=>a.mae-b.mae);
+  trials.forEach((trial,i)=>{
+    const tr=element('tr');if(i===0)tr.className='winning-trial';
+    const algorithm=trial.algorithm+(i===0?' · seleccionado':'');
+    for(const v of [algorithm,Object.entries(trial.parameters).map(([k,v])=>`${k}: ${v}`).join(' · '),String(trial.feature_columns.length),imputationLabel(trial.imputation),fmt(trial.fold_mae?.[0]),fmt(trial.fold_mae?.[1]),fmt(trial.mae)])tr.append(element('td',v));
+    table.append(tr);
+  });
+  const wrap=element('div',undefined,'table-scroll selection-table');wrap.append(table);selection.append(wrap);
 }
 
 function showForecast(run) {
@@ -321,27 +350,26 @@ function showHistoryDetail(run) {
     item.append(element("small", label), element("strong", String(run.input?.[key] ?? "—")));
     grid.append(item);
   }
-  const prediction = element("div", undefined, "history-prediction");
-  prediction.append(
-    element("span", "PM2.5 estimado a +6 h"),
-    element("strong", `${fmt(run.prediction?.pm25_predicted)} µg/m³`),
-    element("small", `Fecha objetivo: ${date(run.prediction?.target_at)}`),
-  );
-  detail.append(grid, prediction);
-
-  if (run.observed_pm25 !== null && run.observed_pm25 !== undefined) {
-    detail.append(element(
-      "p",
-      `Observación posterior: ${fmt(run.observed_pm25)} µg/m³ · Error absoluto: ${fmt(run.absolute_error)} µg/m³${run.observed_is_simulated ? " · dato simulado" : " · dato histórico"}`,
-      "help-text",
-    ));
-  } else {
-    detail.append(element(
-      "p",
-      "Todavía no existe una observación registrada para la fecha objetivo.",
-      "help-text",
-    ));
-  }
+  detail.append(grid,element("p",`Fecha objetivo: ${date(run.prediction?.target_at)}`,"help-text"));
+  const resultGrid=element('div',undefined,'result-pair');
+  const predicted=element('div',undefined,'result-value');predicted.append(element('label','Pronóstico IA (µg/m³)'),element('strong',fmt(run.prediction?.pm25_predicted)),element('small','Valor original · no editable'));
+  const actual=element('div',undefined,'result-value actual-value');actual.append(element('label','Resultado observado (µg/m³)'));
+  resultGrid.append(predicted,actual);detail.append(resultGrid);
+  if(run.observed_pm25!=null){
+    const input=element('input');input.type='number';input.min='0';input.step='any';input.value=String(run.observed_pm25);actual.append(input,element('small',run.validated_at?'Confirmado · puedes corregirlo':'Pendiente de confirmación'));
+    const confirm=element('button','Confirmar resultado observado','button-primary');
+    input.addEventListener('input',()=>{confirm.textContent=Number(input.value)===Number(run.observed_pm25)?'Confirmar resultado observado':'Guardar corrección y confirmar';});
+    confirm.addEventListener('click',()=>{
+      const value=Number(input.value);
+      if(!input.value.trim()||!Number.isFinite(value)||value<0){notify('Introduce un PM2.5 no negativo.','error');return;}
+      if(value!==Number(run.observed_pm25)&&!window.confirm('Se corregirá la observación original de la hora objetivo. ¿Continuar?'))return;
+      action('Guardando validación…',async()=>{
+        await request(`/predictions/${run.id}/confirm`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pm25:value,expected_pm25:run.observed_pm25})});
+        await refreshHistory();const updated=historyList.find(x=>x.id===run.id);if(updated)showHistoryDetail(updated);notify('Resultado confirmado.','ok');
+      });
+    });
+    detail.append(element('p',`Error absoluto: ${fmt(run.absolute_error)} µg/m³`,'help-text'),confirm);
+  }else actual.append(element('strong','—'),element('small','Pendiente de medición de la hora objetivo'));
 
   const button = element("button", "Ver en Pronóstico", "button-secondary");
   button.addEventListener("click", () => {
@@ -361,7 +389,7 @@ async function refreshHistory() {
       fmt(run.input?.pm25),
       fmt(run.prediction?.pm25_predicted),
       date(run.prediction?.target_at),
-      run.observed_pm25 === null ? "—" : fmt(run.observed_pm25),
+      run.observed_pm25 === null ? "—" : `${fmt(run.observed_pm25)}${run.validated_at ? " ✓" : ""}`,
       run.absolute_error === null ? "—" : fmt(run.absolute_error),
       button,
     ];
@@ -374,6 +402,7 @@ async function refreshAll() {
   await refreshState();
   await refreshModels();
   await refreshHistory();
+  await refreshUploads();
   controls();
 }
 
@@ -402,18 +431,16 @@ function renderTraining(result) {
     : result.status === "promoted"
       ? "Nuevo modelo promovido"
       : "Candidato evaluado; se conserva el modelo activo";
-  card.append(element("h2", title), element("p", result.note));
+  card.append(element("span", result.status === "not_promoted" ? "Evaluación finalizada" : "✓ Modelo disponible", "completion-label"), element("h2", title), element("p", result.note));
 
   const split = result.split ?? {};
   const items = [
     ["Versión", result.model_version],
     ["Horizonte", "6 horas"],
     ["Observaciones disponibles", count(result.observations)],
-    ["Mediciones simuladas disponibles", count(result.simulated_observations)],
     ["Ejemplos de entrenamiento", count(split.train_examples)],
     ["Ejemplos nuevos usados en el ajuste", count(split.new_training_examples)],
-    ["Ejemplos de validación", count(split.validation_examples)],
-    ["Ejemplos de prueba", count(split.test_examples)],
+    ["Ejemplos de referencia", count(split.test_examples)],
   ];
   const grid = element("div", undefined, "detail-grid");
   for (const [label, value] of items) {
@@ -428,7 +455,7 @@ function renderTraining(result) {
     for (const metric of result.metrics) {
       list.append(element(
         "p",
-        `${metric.evaluation_set === "retrain_validation" && split.protocol === "fixed_historical_benchmark_v1" ? "Referencia histórica común" : metric.evaluation_set}: MAE ${fmt(metric.mae)} · RMSE ${fmt(metric.rmse)} · R² ${fmt(metric.r2, 3)} · ${count(metric.sample_count)} ejemplos`,
+        `${metric.evaluation_set === "retrain_validation" && split.protocol === "v2_fixed_reference" ? "Referencia histórica común" : metric.evaluation_set}: MAE ${fmt(metric.mae)} · RMSE ${fmt(metric.rmse)} · R² ${fmt(metric.r2, 3)} · ${count(metric.sample_count)} ejemplos`,
       ));
     }
     card.append(list);
@@ -449,11 +476,12 @@ function buildObservationForm() {
   for (const [key, label, defaultValue] of fields) {
     const wrapper = element("div", undefined, "field");
     const inputLabel = element("label", label);
-    const input = element("input");
+    const input = element(key === "wd" ? "select" : "input");
+    if(key === "wd") for(const direction of "N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW Desconocido".split(" ")){const option=element("option",direction);option.value=direction;input.append(option);}
     input.id = `field-${key}`;
     input.name = key;
     inputLabel.htmlFor = input.id;
-    input.type = key === "wd" ? "text" : "number";
+    if(key !== "wd") input.type = "number";
     if (key !== "wd") input.step = "any";
     if (key === "pm25") {
       input.required = true;
@@ -478,45 +506,87 @@ $("port").addEventListener("change", () => {
   controls();
   action("Conectando con el puerto seleccionado…", async () => {
     await refreshAll();
-    notify("Conexión correcta.", "ok");
+    notify("", "ok");
   });
 });
 
 buildObservationForm();
 $("historical-file").addEventListener("change", controls);
-
-$("initial-btn").addEventListener("click", () => action(
-  "Preparando el entrenamiento inicial… No cierres esta página.",
-  async () => {
-    const body = new FormData();
-    if ($("historical-file").files.length) {
-      body.append("file", $("historical-file").files[0]);
+let activeUpload=null, issueOffset=0;
+function showUpload(summary){
+  activeUpload=summary;
+  const box=$("upload-result");box.hidden=false;box.replaceChildren(element('h2',summary.filename));
+  const grid=element('div',undefined,'detail-grid');
+  for(const [label,key] of [['Recibidas','received'],['Sin incidencias','valid'],['Con faltantes','missing'],['Inválidas','invalid'],['Duplicadas','duplicate'],['Conflictos','conflict'],['Insertadas','inserted'],['Actualizadas','updated'],['Descartadas','discarded'],['Pendientes','pending']]){
+    const item=element('div');item.append(element('small',label),element('strong',count(summary[key])));grid.append(item);
+  }
+  box.append(grid);
+  if(summary.pending){
+    const auto=element('button','Revisión automática','button-primary');auto.addEventListener('click',()=>resolveIssues('auto'));
+    const manual=element('button','Revisión manual','button-secondary');manual.addEventListener('click',()=>action('Cargando incidencias…',async()=>{issueOffset=0;await renderIssues();notify('Revisión manual habilitada.','ok');}));box.append(auto,manual);
+  }else{$('review-panel').hidden=true;box.append(element('p','Carga revisada. Los registros aceptados están disponibles en PostgreSQL.'));}
+}
+async function refreshUploads(){
+  const list=$('uploads-list');list.replaceChildren();
+  const uploads=await request('/datasets/uploads');
+  for(const summary of uploads){const row=element('div',undefined,'upload-row');row.append(element('p',`${summary.filename} · ${count(summary.inserted)} insertadas · ${count(summary.updated)} actualizadas · ${count(summary.pending)} pendientes`));const b=element('button','Ver carga','button-secondary');b.addEventListener('click',()=>{issueOffset=0;$('review-panel').hidden=true;showUpload(summary);});row.append(b);list.append(row);}
+  if(!uploads.length)list.append(element('p','Sin cargas.'));
+}
+function resolveIssues(actionName,id=null,corrections=null){
+  const reviewOpen=!$('review-panel').hidden;
+  return action('Resolviendo incidencias…',async()=>{
+    const result=await request(`/datasets/${activeUpload.id}/resolve`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:actionName,id,corrections})});
+    showUpload(result);await refreshState();await refreshUploads();
+    if(result.pending && reviewOpen){issueOffset=Math.min(issueOffset,Math.floor((result.pending-1)/10)*10);await renderIssues();}
+    notify('Revisión registrada.','ok');
+  });
+}
+async function renderIssues(){
+  $('review-panel').hidden=false;const list=$('issue-list');list.replaceChildren();
+  const rows=await request(`/datasets/${activeUpload.id}/issues?offset=${issueOffset}&limit=10`);
+  const names={'PM2.5':'pm25','PM10':'pm10','SO2':'so2','NO2':'no2','CO':'co','O3':'o3','TEMP':'temp','PRES':'pres','DEWP':'dewp','RAIN':'rain','WSPM':'wspm','wd':'wd'};
+  for(const item of rows){
+    const card=element('article',undefined,'issue-card');card.append(element('h3',`Fila ${item.row_number} · ${({missing:'Faltantes',invalid:'Inválida',conflict:'Conflicto',duplicate:'Duplicada'})[item.kind]}`));
+    const grid=element('div',undefined,'measurement-grid');const inputs={};
+    for(const [key,value] of Object.entries(item.raw)){
+      if(key.startsWith('_'))continue;
+      const label=element('label',key);const input=element('input');input.value=value??'';
+      const invalid=Boolean(item.errors[key]||item.missing.includes(key)||(item.errors.date&&['year','month','day','hour'].includes(key)));
+      input.className=invalid?'field-invalid':'field-valid';inputs[key]=input;label.append(input);
+      if(invalid)label.append(element('small',item.errors[key]??'Faltante o fecha inválida'));
+      if(item.existing && names[key]) label.append(element('small',`Existente: ${item.existing[names[key]]??'NULL'}`));
+      grid.append(label);
     }
-    const result = await request("/train-initial", { method: "POST", body });
-    renderTraining(result);
-    await refreshAll();
-    notify("Entrenamiento inicial completado.", "ok");
-  },
-));
+    card.append(grid);
+    const corrections=()=>Object.fromEntries(Object.entries(inputs).map(([key,input])=>[key,input.value]));
+    for(const [label,method] of [['Autoresolver','auto'],['Aceptar corrección / conservar existente','accept'],['Reemplazar existente con corrección','replace'],['Descartar','discard']]){
+      if(method==='replace'&&item.kind!=='conflict')continue;
+      const b=element('button',label,'button-secondary');b.addEventListener('click',()=>resolveIssues(method,item.id,method==='auto'||method==='discard'?null:corrections()));card.append(b);
+    }
+    list.append(card);
+  }
+  $('issue-prev').disabled=issueOffset===0;$('issue-next').disabled=issueOffset+10>=activeUpload.pending;
+}
+$('upload-btn').addEventListener('click',()=>action('Analizando CSV…',async()=>{const body=new FormData();body.append('file',$('historical-file').files[0]);$('review-panel').hidden=true;issueOffset=0;showUpload(await request('/datasets/upload',{method:'POST',body}));$('historical-file').value='';await refreshState();await refreshUploads();notify('Archivo analizado.','ok');}));
+$('auto-all').addEventListener('click',()=>resolveIssues('auto'));
+$('issue-prev').addEventListener('click',()=>action('Cargando…',async()=>{issueOffset=Math.max(0,issueOffset-10);await renderIssues();}));
+$('issue-next').addEventListener('click',()=>action('Cargando…',async()=>{issueOffset+=10;await renderIssues();}));
 
-$("retrain-btn").addEventListener("click", () => action(
-  "Entrenando el candidato y comparándolo con el modelo activo…",
-  async () => {
-    const result = await request("/retrain", { method: "POST" });
-    renderTraining(result);
-    await refreshAll();
-    $("metric-model").value = String(result.model_id);
-    await loadMetrics();
-    notify(result.status === "promoted"
-      ? "El nuevo modelo fue promovido."
-      : "El modelo anterior se mantiene activo.", "ok");
-  },
-));
+$("train-btn").addEventListener("click", () => action("", async () => {
+  const retraining=Boolean(state?.trained);
+  $("train-progress").hidden=false;$("training-result").hidden=true;
+  try {
+    const result=await request(retraining?"/retrain":"/train-initial",{method:"POST"});
+    renderTraining(result);await refreshAll();
+    $("metric-model").value=String(result.model_id);await loadMetrics();
+    notify(retraining?(result.status==='promoted'?'Nuevo modelo activo.':'Candidato evaluado; modelo activo conservado.'):'Modelo inicial entrenado.','ok');
+  }finally{$("train-progress").hidden=true;}
+}));
 
 $("observation-form").addEventListener("submit", (event) => {
   event.preventDefault();
   action("Registrando la medición y calculando el pronóstico a seis horas…", async () => {
-    const observation = {};
+    const observation = {is_simulated: false};
     for (const [key] of fields) {
       const value = $(`field-${key}`).value.trim();
       observation[key] = key === "wd" ? (value || "Desconocido") : (value === "" ? null : Number(value));
@@ -554,5 +624,5 @@ $("refresh-history").addEventListener("click", () => action(
 ));
 
 refreshAll()
-  .then(() => notify("Sistema conectado. Consulta el estado y registra una medición.", "ok"))
-  .catch((error) => notify(error.message, "error"));
+  .then(() => notify(""))
+  .catch((error) => {$("connection").textContent="Sin conexión";$("connection").classList.remove("connected");notify(error.message,"error");});

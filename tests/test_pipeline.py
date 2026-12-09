@@ -1,175 +1,115 @@
+import csv
+import io
 import numpy as np
 import pandas as pd
 import pytest
-
-from src.preprocessing import (
-    FEATURE_COLUMNS,
-    HORIZON_HOURS,
-    build_features,
-    prediction_features,
-    prepare_supervised,
-)
-from src.train_model import (
-    calculate_metrics,
-    split_initial,
-    split_retrain,
-)
+from src.preprocessing import FEATURE_COLUMNS, build_features, prepare_supervised, prediction_features
+from src.data_import import classify_row, validate_row, read_rows, FIELDS
+from src.train_model import calculate_metrics, train, split_data, split_initial
+from src.model_selection import temporal_folds
 
 
-def make_data(n=240, simulated_from=None):
-    dates = pd.date_range("2017-01-01", periods=n, freq="h")
-    frame = pd.DataFrame({
-        "id": np.arange(1, n + 1),
-        "observed_at": dates,
-        "pm25": 30 + 10 * np.sin(np.arange(n) / 8) + np.arange(n) * 0.02,
-        "pm10": 50 + np.arange(n) * 0.01,
-        "so2": 5.0,
-        "no2": 20.0,
-        "co": 400.0,
-        "o3": 30.0,
-        "temp": 10 + np.sin(np.arange(n) / 24),
-        "pres": 1015.0,
-        "dewp": 2.0,
-        "rain": 0.0,
-        "wd": "NW",
-        "wspm": 2.0,
-        "is_simulated": False,
-    })
-    if simulated_from is not None:
-        frame.loc[frame.index >= simulated_from, "is_simulated"] = True
-    return frame
+def make_data(n=600):
+    x=np.arange(n)
+    return pd.DataFrame(dict(id=x+1,observed_at=pd.date_range('2017-01-01',periods=n,freq='h'),pm25=30+10*np.sin(x/8)+x*.02,pm10=50+x*.01,so2=5.,no2=20.,co=400.,o3=30.,temp=10+np.sin(x/24),pres=1015.,dewp=2.,rain=0.,wd='NW',wspm=2.,is_simulated=False,source='csv'))
 
 
-def test_feature_contract_matches_six_hour_notebook():
-    data = make_data(80)
-    features = build_features(data)
-    assert len(FEATURE_COLUMNS) == 32
-    assert features.loc[30, "pm25_t"] == pytest.approx(data.loc[30, "pm25"])
-    assert features.loc[30, "pm25_lag_6"] == pytest.approx(data.loc[24, "pm25"])
-    assert features.loc[30, "pm25_lag_24"] == pytest.approx(data.loc[6, "pm25"])
+def raw_row():
+    return dict(zip(FIELDS,['2013','3','1','0','Wanliu','8','8','6','28','400','52','-0.7','1023','-18.8','0','4.4','NNW']))
 
 
-def test_supervised_target_is_exactly_six_hours_ahead():
-    data = make_data(80)
-    origins = prepare_supervised(data)
-    assert HORIZON_HOURS == 6
-    assert len(origins) == 80 - 6
-    first = origins.iloc[0]
-    assert first["target"] == pytest.approx(data.loc[6, "pm25"])
-    assert first["target_at"] == data.loc[6, "observed_at"]
+def test_csv_parser():
+    buffer=io.StringIO();writer=csv.DictWriter(buffer,fieldnames=FIELDS);writer.writeheader();writer.writerow(raw_row())
+    assert read_rows(buffer.getvalue().encode())==[raw_row()]
 
 
-def test_prediction_features_are_one_row_with_same_feature_order():
-    data = make_data(80)
-    latest = prediction_features(data.tail(25))
-    assert latest.shape == (1, 32)
-    assert latest.columns.tolist() == FEATURE_COLUMNS
-    assert latest.iloc[0]["pm25_t"] == pytest.approx(data.iloc[-1]["pm25"])
-    assert latest.iloc[0]["pm25_lag_6"] == pytest.approx(data.iloc[-7]["pm25"])
+@pytest.mark.parametrize('field,value',[('PM2.5','-2'),('CO','abc'),('PRES','0'),('wd','XYZ'),('station','Other'),('hour','24'),('month','13'),('TEMP','inf')])
+def test_invalid_fields(field,value):
+    raw=raw_row();raw[field]=value
+    assert classify_row(raw,{})[0]=='invalid'
 
 
-def test_prediction_requires_25_hourly_observations():
-    with pytest.raises(ValueError, match="25 observaciones"):
-        prediction_features(make_data(24))
+def test_missing_is_not_invalid():
+    raw=raw_row();raw['O3']='NA';raw['PM2.5']=''
+    _,values,errors,missing=validate_row(raw)
+    assert not errors and values['pm25'] is None and set(missing)=={'O3','PM2.5'}
 
 
-def test_initial_split_does_not_leak_future_targets():
-    origins = prepare_supervised(make_data(500))
-    meta = split_initial(origins)
-    train = origins[origins["split"] == "train"]
-    validation = origins[origins["split"] == "validation"]
-    test = origins[origins["split"] == "test"]
-    assert len(train) > 0 and len(validation) > 0 and len(test) > 0
-    assert train["target_at"].max() < validation["observed_at"].min()
-    assert validation["target_at"].max() < test["observed_at"].min()
-    assert meta["horizon_hours"] == 6
+def test_duplicate_conflict():
+    raw=raw_row();at,values,_,_=validate_row(raw)
+    assert classify_row(raw,{at:values})[0]=='duplicate'
+    raw['PM2.5']='12'
+    assert classify_row(raw,{at:values})[0]=='conflict'
 
 
-@pytest.mark.parametrize("new_count", [1, 2, 7, 37, 60])
-def test_retraining_uses_fixed_reference_and_new_targets(new_count):
-    historical_count = 600
-    data = make_data(historical_count + new_count, simulated_from=historical_count)
-    origins = prepare_supervised(data)
-    meta = split_retrain(origins, new_count, data.loc[historical_count, "observed_at"])
-    original = prepare_supervised(data.iloc[:historical_count])
-    split_initial(original)
-    train_rows = origins[origins["split"] == "train"]
-    reference = origins[origins["split"] == "validation"]
-    new_train = train_rows[train_rows["target_is_simulated"]]
-    historical_train = train_rows[~train_rows["target_is_simulated"]]
-    assert len(new_train) == new_count
-    assert meta["new_training_examples"] == new_count
-    assert set(historical_train.id) == set(original.loc[original["split"].isin(["train", "validation"]), "id"])
-    assert set(reference.id).issubset(set(original.loc[original["split"] == "test", "id"]))
-    assert not reference["target_is_simulated"].any()
-    assert historical_train["target_at"].max() < reference["observed_at"].min()
-    assert reference["target_at"].max() < new_train["observed_at"].min() - pd.Timedelta(hours=24)
-    assert meta["promotion_eligible"] is True
-    assert meta["independent_test"] is False
-    if new_count == 1:
-        assert not new_train.iloc[0]["is_simulated"]
+def test_exact_horizon_with_gaps():
+    data=make_data(80);data=data.drop(index=[3,6,30])
+    frame=build_features(data)
+    assert len(FEATURE_COLUMNS)==32
+    assert pd.isna(frame.loc[9,'pm25_lag_6'])
+    origins=prepare_supervised(data)
+    assert not (origins.observed_at==data.observed_at.iloc[0]).any()
+    assert ((origins.target_at-origins.observed_at)==pd.Timedelta(hours=6)).all()
+    assert origins.iloc[0].target==pytest.approx(data.loc[7,'pm25'])
 
 
-def test_reference_does_not_change_when_new_data_arrives():
-    references = []
-    for n in (1, 7, 60):
-        data = make_data(600 + n, simulated_from=600)
-        origins = prepare_supervised(data)
-        split_retrain(origins, n, data.loc[600, "observed_at"])
-        references.append(origins.loc[origins["split"] == "validation", "id"].tolist())
-    assert references[0] == references[1] == references[2]
+def test_future_never_changes_features():
+    data=make_data(80)
+    one=build_features(data).loc[40,FEATURE_COLUMNS]
+    data.loc[41:,'pm25']=9999
+    two=build_features(data).loc[40,FEATURE_COLUMNS]
+    pd.testing.assert_series_equal(one,two)
 
 
-def test_retraining_without_new_targets_is_rejected():
-    data = make_data(600)
-    with pytest.raises(ValueError, match="no hay nuevos objetivos"):
-        split_retrain(prepare_supervised(data), 0)
+def test_prediction_with_gaps():
+    data=make_data(80).drop(index=[70,73])
+    frame=prediction_features(data.tail(25))
+    assert list(frame.columns)==FEATURE_COLUMNS and frame.shape==(1,32)
+    assert pd.isna(frame.iloc[0]['pm25_lag_6'])
 
 
-def test_retraining_missing_origin_is_not_a_label():
-    data = make_data(601, simulated_from=600)
-    data.loc[594, "pm25"] = np.nan
-    with pytest.raises(ValueError, match="no hay nuevos objetivos"):
-        split_retrain(prepare_supervised(data), 1, data.loc[600, "observed_at"])
+def test_no_imputed_labels():
+    data=make_data(80);data.loc[30,'pm25']=np.nan
+    origins=prepare_supervised(data)
+    assert 25 not in origins.id.values and 31 not in origins.id.values
+
+
+def test_reference_stable_and_fit_isolated():
+    data=make_data(800)
+    original=prepare_supervised(data.iloc[:600]);ref=split_initial(original)
+    fit1,test1=split_data(original,ref)
+    extended=prepare_supervised(data);fit2,test2=split_data(extended,ref)
+    assert list(test1.id)==list(test2.id)
+    assert set(fit2.id).isdisjoint(test2.id)
+    assert len(fit2)>len(fit1)
+    assert ((fit2.target_at < pd.Timestamp(ref['reference_start'])-pd.Timedelta(hours=24)) | (fit2.observed_at-pd.Timedelta(hours=24)>pd.Timestamp(ref['reference_end']))).all()
+    for fit,valid in temporal_folds(fit2):
+        assert fit.target_at.max()<valid.observed_at.min()
+
+
+def test_selection_and_retraining():
+    data=make_data(800);data.loc[600:,'source']='manual';data.loc[600:,'is_simulated']=True
+    active,original,metrics,meta,_=train(data.iloc[:600])
+    frozen=original.loc[original.split=='test'].copy()
+    candidate,origins,metrics,next_meta,comparison=train(data,active,meta,meta['training_target_end'],frozen)
+    assert next_meta['new_training_examples']>0 and next_meta['manual_training_examples']>0
+    assert len(next_meta['selection_trials'])>=10
+    assert len(next_meta['feature_columns']) in (12,18,24,32)
+    assert metrics[0]['sample_count']==len(frozen)
+    assert comparison['incumbent']['sample_count']==len(frozen)
+    assert np.isfinite(candidate.predict(prediction_features(data.tail(25)))).all()
 
 
 def test_metrics():
-    actual = np.arange(20, dtype=float)
-    predicted = actual + 2
-    result = calculate_metrics(actual, predicted)
-    assert result["mae"] == pytest.approx(2)
-    assert result["rmse"] == pytest.approx(2)
-    assert result["sample_count"] == 20
-    assert result["r2"] < 1
+    assert calculate_metrics([10],[12])==dict(mae=2.,rmse=2.,r2=None,sample_count=1)
 
 
-def test_metrics_single_example():
-    result = calculate_metrics([10], [12])
-    assert result["r2"] is None
-    assert result["mae"] == 2
-    assert result["rmse"] == 2
-
-
-@pytest.mark.parametrize("compatible", [True, False])
-def test_candidate_trained_with_one_new_label_and_comparable_metrics(compatible):
-    from src.train_model import train
-
-    data = make_data(601, simulated_from=600)
-    incumbent, _, _, _, _ = train(data.iloc[:600])
-    candidate, origins, metrics, meta, comparison = train(
-        data, incumbent=incumbent, incumbent_compatible=compatible
-    )
-    assert meta["new_training_examples"] == 1
-    assert metrics[0]["sample_count"] == meta["validation_origins"]
-    assert np.isfinite(candidate.predict(origins.loc[origins["split"] == "validation", FEATURE_COLUMNS])).all()
-    assert comparison["promotion_eligible"] is compatible
-    if compatible:
-        assert comparison["incumbent"]["sample_count"] == metrics[0]["sample_count"]
-        assert comparison["promoted"] == (
-            comparison["candidate"]["mae"] < comparison["incumbent"]["mae"]
-            and comparison["candidate"]["rmse"] <= comparison["incumbent"]["rmse"]
-            and comparison["candidate"]["mae"] < comparison["persistence"]["mae"]
-        )
-    else:
-        assert comparison["incumbent"] is None
-        assert not comparison["promoted"]
+def test_manual_observation_and_confirmation():
+    from src.schemas import Observation, ResultConfirmation
+    from pydantic import ValidationError
+    assert Observation(pm25=45).is_simulated is False
+    assert Observation(pm25=45, wd='nnw').wd == 'NNW'
+    assert ResultConfirmation(pm25=47, expected_pm25=45).pm25 == 47
+    for value in (-1, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            ResultConfirmation(pm25=value, expected_pm25=45)

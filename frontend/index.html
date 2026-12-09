@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#12384b">
   <title>Wanliu Air Forecast</title>
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=2.1">
 </head>
 <body>
 <header class="topbar">
@@ -29,15 +29,14 @@
 <div class="app-shell">
   <nav class="tabs" aria-label="Secciones principales">
     <button data-tab="forecast" class="active">Pronóstico</button>
+    <button data-tab="data">Datos</button>
     <button data-tab="training">Entrenamiento</button>
     <button data-tab="metrics">Métricas</button>
     <button data-tab="history">Historial</button>
   </nav>
 
   <main>
-    <div id="notice" class="notice" role="status" aria-live="polite">
-      Consultando el estado del sistema…
-    </div>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 
     <section id="forecast" class="section active">
       <div class="page-heading">
@@ -67,14 +66,6 @@
         </div>
       </article>
 
-      <div class="forecast-explanation card">
-        <div class="explanation-icon">↗</div>
-        <div>
-          <h2>¿Cómo interpretar este resultado?</h2>
-          <p>El valor mostrado es una estimación puntual para seis horas después de la medición registrada. No representa una certeza ni una medición ambiental en tiempo real.</p>
-        </div>
-      </div>
-
       <article class="card measurement-card">
         <div class="card-heading">
           <div>
@@ -99,42 +90,36 @@
       </article>
     </section>
 
+    <section id="data" class="section" hidden>
+      <div class="page-heading"><div><span class="eyebrow">CALIDAD DE DATOS</span><h1>Carga incremental</h1><p>Importa observaciones de Wanliu.</p></div></div>
+      <article class="card"><h2>Importar CSV</h2><input id="historical-file" type="file" accept=".csv"><button id="upload-btn" class="button-primary">Analizar e importar</button><p class="help-text">Las filas sin incidencias se insertan directamente. Los duplicados exactos se cuentan y descartan. Las demás incidencias se revisan antes de entrenar.</p></article>
+      <article id="upload-result" class="card" hidden></article>
+      <article id="review-panel" class="card" hidden><h2>Revisión manual</h2><p>Verde: válido. Rojo: faltante o inválido. Compare los registros que tengan la misma fecha.</p><button id="auto-all" class="button-primary">Autoresolver todos los pendientes</button><div id="issue-list"></div><button id="issue-prev" class="button-secondary">Anterior</button> <button id="issue-next" class="button-secondary">Siguiente</button></article>
+      <article class="card"><h2>Historial de cargas</h2><div id="uploads-list"></div></article>
+    </section>
+
     <section id="training" class="section" hidden>
       <div class="page-heading">
         <div>
           <span class="eyebrow">CICLO DEL MODELO</span>
           <h1>Entrenamiento</h1>
-          <p>Importa el histórico de Wanliu y administra las versiones del modelo de seis horas.</p>
+          <p>Gestiona las versiones del modelo a seis horas.</p>
         </div>
       </div>
 
       <div class="stats-grid">
-        <article class="stat-card"><small>Observaciones históricas</small><strong id="historical-count">—</strong></article>
-        <article class="stat-card"><small>Mediciones nuevas simuladas</small><strong id="simulated-count">—</strong></article>
+        <article class="stat-card"><small>Observaciones disponibles</small><strong id="historical-count">—</strong></article>
+        <article class="stat-card"><small>Registros manuales</small><strong id="manual-count">—</strong></article>
         <article class="stat-card"><small>Modelo activo</small><strong id="active-version" class="version-text">Sin entrenar</strong></article>
       </div>
 
-      <div class="two-columns">
-        <article class="card">
-          <span class="eyebrow">PRIMER ENTRENAMIENTO</span>
-          <h2>Entrenamiento inicial</h2>
-          <p>Si la base está vacía, selecciona el CSV histórico original de Wanliu. Si el histórico ya está guardado en PostgreSQL, el sistema lo reutilizará sin volver a importarlo.</p>
-          <label for="historical-file">Dataset histórico (CSV)</label>
-          <input id="historical-file" type="file" accept=".csv">
-          <button id="initial-btn" class="button-primary" disabled>Importar y entrenar</button>
-          <p id="initial-help" class="help-text">Se utiliza el histórico UCI de 35.064 registros. El entrenamiento inicial se realiza una sola vez.</p>
-        </article>
-
-        <article class="card">
-          <span class="eyebrow">ACTUALIZACIÓN DEL MODELO</span>
-          <h2>Reentrenamiento</h2>
-          <p>Combina el histórico original con las nuevas mediciones registradas individualmente y evalúa un modelo candidato.</p>
-          <div class="info-box">
-            Desde una medición nueva con objetivo conocido a +6 h, se ajusta un candidato con el histórico de entrenamiento y los ejemplos nuevos. Ambos modelos se comparan en una referencia histórica reservada, sin usarla para el ajuste. La comparación y cualquier promoción son demostrativas, no una validación de rendimiento futuro.
-          </div>
-          <button id="retrain-btn" class="button-primary" disabled>Evaluar y reentrenar</button>
-        </article>
-      </div>
+      <article class="card train-panel">
+        <h2 id="train-title">Entrenamiento inicial</h2>
+        <p>Selección de modelos y configuración mediante validación temporal.</p>
+        <button id="train-btn" class="button-primary" disabled>Entrenar modelo</button>
+        <p id="initial-help" class="help-text"></p>
+        <div id="train-progress" class="train-progress" role="status" hidden><span class="spinner"></span><div><strong>Entrenamiento en curso</strong><p>Preparación de datos, búsqueda y evaluación. Espera el resultado.</p></div><div class="indeterminate"></div></div>
+      </article>
 
       <article id="training-result" class="card result-card" hidden></article>
 
@@ -145,7 +130,7 @@
         </div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>Versión</th><th>Tipo</th><th>Estado</th><th>Observaciones</th><th>Evaluación</th></tr></thead>
+            <thead><tr><th>Versión</th><th>Tipo</th><th>Estado</th><th>Observaciones</th><th>Algoritmo</th></tr></thead>
             <tbody id="versions"><tr><td colspan="5">Sin modelos registrados.</td></tr></tbody>
           </table>
         </div>
@@ -189,7 +174,7 @@
 
       <article class="card">
         <h2>Cómo se evaluó</h2>
-        <div id="evaluation-details" class="detail-grid"></div>
+        <div id="evaluation-details" class="detail-grid"></div><div id="selection-details"></div>
       </article>
     </section>
 
@@ -209,15 +194,15 @@
             <tbody id="history-list"><tr><td colspan="7">Sin predicciones registradas.</td></tr></tbody>
           </table>
         </div>
-        <p class="help-text">La observación posterior y el error aparecen cuando se registra una medición para la fecha objetivo. Las mediciones ingresadas manualmente son simuladas.</p>
+        <p class="help-text">La observación posterior y el error aparecen cuando se registra una medición para la fecha objetivo.</p>
       </article>
       <article id="history-detail" class="card" hidden></article>
     </section>
   </main>
 
-  <footer>Wanliu Air Forecast · Prototipo académico · Dataset histórico UCI y mediciones simuladas.</footer>
+  <footer>Wanliu Air Forecast · Prototipo académico · Dataset histórico UCI.</footer>
 </div>
 
-<script src="app.js?v=6h-retrain-3" defer></script>
+<script src="app.js?v=2.1" defer></script>
 </body>
 </html>

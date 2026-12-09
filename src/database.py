@@ -13,7 +13,7 @@ from .preprocessing import FEATURE_COLUMNS, HORIZON_HOURS
 from .schemas import MEASUREMENTS
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = ROOT / "models" / "wanliu_6h"
+MODEL_DIR = ROOT / "models" / "wanliu_v2"
 
 
 def connect_params():
@@ -25,7 +25,7 @@ def connect_params():
     return {
         "host": os.getenv("BEIJING_DB_HOST", "127.0.0.1"),
         "port": int(os.getenv("BEIJING_DB_PORT", "5432")),
-        "dbname": os.getenv("BEIJING_DB_NAME", "wanliu_pm25_6h"),
+        "dbname": os.getenv("BEIJING_DB_NAME", "wanliu_pm25_v2_test"),
         "user": os.getenv("BEIJING_DB_USER", "beijing_app"),
         "password": password,
         "row_factory": dict_row,
@@ -70,40 +70,6 @@ def next_time(conn):
     return last + timedelta(hours=1) if last is not None else None
 
 
-def create_upload(conn, filename, kind, count, first, last):
-    return conn.execute(
-        """INSERT INTO data_uploads(filename,kind,row_count,first_time,last_time)
-           VALUES (%s,%s,%s,%s,%s) RETURNING id""",
-        (filename, kind, count, first, last),
-    ).fetchone()["id"]
-
-
-def import_historical(conn, frame, filename):
-    upload_id = create_upload(
-        conn,
-        filename,
-        "historical",
-        len(frame),
-        frame.observed_at.iloc[0].to_pydatetime(),
-        frame.observed_at.iloc[-1].to_pydatetime(),
-    )
-    columns = ", ".join(
-        ("observed_at", *MEASUREMENTS, "source", "is_simulated", "upload_id")
-    )
-    with conn.cursor().copy(f"COPY observations ({columns}) FROM STDIN") as copy:
-        for row in frame[["observed_at", *MEASUREMENTS]].itertuples(
-            index=False, name=None
-        ):
-            copy.write_row((
-                row[0].to_pydatetime(),
-                *(clean(value) for value in row[1:]),
-                "historical",
-                False,
-                upload_id,
-            ))
-    return upload_id
-
-
 def insert_observation(conn, item, observed_at):
     columns = ", ".join(
         ("observed_at", *MEASUREMENTS, "source", "is_simulated", "upload_id")
@@ -112,7 +78,7 @@ def insert_observation(conn, item, observed_at):
         observed_at,
         *(getattr(item, name) for name in MEASUREMENTS),
         "manual",
-        True,
+        item.is_simulated,
         None,
     )
     placeholders = ", ".join(["%s"] * len(values))
@@ -124,7 +90,7 @@ def insert_observation(conn, item, observed_at):
 
 def observations(conn, limit=None):
     columns = ", ".join(
-        ("id", "observed_at", *MEASUREMENTS, "is_simulated")
+        ("id", "observed_at", *MEASUREMENTS, "is_simulated", "source")
     )
     if limit is None:
         rows = conn.execute(
@@ -137,7 +103,7 @@ def observations(conn, limit=None):
         ).fetchall()[::-1]
     return pd.DataFrame(
         rows,
-        columns=["id", "observed_at", *MEASUREMENTS, "is_simulated"],
+        columns=["id", "observed_at", *MEASUREMENTS, "is_simulated", "source"],
     )
 
 
@@ -241,8 +207,22 @@ def store_model(
 
     conn.execute(
         """UPDATE training_runs
-           SET status='succeeded',split_metadata=%s,finished_at=NOW()
+           SET status='succeeded',split_metadata=%s,parameters=%s,finished_at=NOW()
            WHERE id=%s""",
-        (Jsonb(split_metadata), run_id),
+        (Jsonb(split_metadata), Jsonb(split_metadata.get("model_parameters", {})), run_id),
     )
     return model_id
+
+
+def reference_rows(conn, run_id):
+    rows = conn.execute("SELECT p.observation_id AS id,p.features,p.target,o.observed_at FROM processed_observations p JOIN observations o ON o.id=p.observation_id WHERE p.training_run_id=%s AND p.split='test' ORDER BY o.observed_at", (run_id,)).fetchall()
+    result = pd.DataFrame([dict(id=r['id'],observed_at=r['observed_at'],target=r['target'],**r['features']) for r in rows])
+    if result.empty:
+        raise ValueError('Falta la referencia inicial guardada.')
+    result['target_at'] = result.observed_at + pd.Timedelta(hours=6)
+    result['split'] = 'test'
+    for key in FEATURE_COLUMNS:
+        if key != 'wd':
+            result[key] = pd.to_numeric(result[key],errors='coerce')
+    result['wd'] = result['wd'].astype(object).where(result['wd'].notna(),float('nan'))
+    return result

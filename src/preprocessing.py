@@ -42,8 +42,12 @@ def build_features(data: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("No hay observaciones para preparar.")
     if frame["observed_at"].duplicated().any():
         raise ValueError("La serie contiene fechas duplicadas.")
-    if not frame["observed_at"].diff().dropna().eq(pd.Timedelta(hours=1)).all():
-        raise ValueError("Las observaciones deben ser consecutivas, con una por hora.")
+    frame['_observed'] = True
+    frame = frame.set_index('observed_at')
+    if frame.index.max() - frame.index.min() > pd.Timedelta(hours=249999):
+        raise ValueError('Intervalo temporal demasiado amplio.')
+    hours = pd.date_range(frame.index.min(), frame.index.max(), freq='h')
+    frame = frame.reindex(hours).rename_axis('observed_at').reset_index()
 
     for column in NUMERIC:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
@@ -83,7 +87,7 @@ def build_features(data: pd.DataFrame) -> pd.DataFrame:
 
     if "is_simulated" not in frame:
         frame["is_simulated"] = False
-    frame["is_simulated"] = frame["is_simulated"].fillna(False).astype(bool)
+    frame["is_simulated"] = frame["is_simulated"].eq(True)
     return frame
 
 
@@ -91,13 +95,17 @@ def prepare_supervised(data: pd.DataFrame) -> pd.DataFrame:
     """Crea un ejemplo por origen: X(t) -> PM2.5(t+6)."""
     frame = build_features(data)
     frame["target"] = frame["pm25"].shift(-HORIZON_HOURS)
-    frame["target_at"] = frame["observed_at"].shift(-HORIZON_HOURS)
+    frame["target_at"] = frame["observed_at"] + pd.Timedelta(hours=HORIZON_HOURS)
+    if "source" not in frame:
+        frame["source"] = np.where(frame["is_simulated"], "manual", "historical")
+    frame["target_source"] = frame["source"].shift(-HORIZON_HOURS)
     frame["target_is_simulated"] = (
         frame["is_simulated"].shift(-HORIZON_HOURS).eq(True)
     )
 
     usable = (
-        frame["pm25_t"].notna()
+        frame["_observed"].eq(True)
+        & frame["pm25_t"].notna()
         & frame["target"].notna()
         & frame["target_at"].notna()
     )
@@ -111,10 +119,6 @@ def prepare_supervised(data: pd.DataFrame) -> pd.DataFrame:
 
 def prediction_features(history: pd.DataFrame) -> pd.DataFrame:
     """Devuelve una fila de 32 características para el último origen disponible."""
-    if len(history) < 25:
-        raise ValueError(
-            "Se necesitan al menos 25 observaciones horarias para calcular el rezago de 24 horas."
-        )
     frame = build_features(history)
     latest = frame.tail(1)
     if latest["pm25_t"].isna().any():

@@ -11,15 +11,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import database as db
-from .data_import import parse_historical
+from . import data_quality as quality
+from .preprocessing import prediction_features
 from .prediction import forecast
-from .preprocessing import FEATURE_COLUMNS, HORIZON_HOURS
-from .schemas import Observation
-from .train_model import ALGORITHM, PARAMETERS, RETRAIN_PROTOCOL, train
+from .preprocessing import HORIZON_HOURS
+from .schemas import Observation, ReviewRequest, ResultConfirmation
+from .train_model import RETRAIN_PROTOCOL, train
 
 app = FastAPI(
     title="Wanliu Air Forecast",
-    version="3.0",
+    version="4.0",
     description=(
         "Pronóstico académico de PM2.5 exactamente seis horas después "
         "de una medición de la estación Wanliu."
@@ -40,7 +41,7 @@ def database_error(request: Request, exc: psycopg.Error):
         content={
             "detail": (
                 "Error de PostgreSQL. Verifica la conexión, los permisos y "
-                "que se haya ejecutado schema.sql o migrate_to_6h.sql."
+                "que se haya ejecutado schema.sql de V2."
             )
         },
     )
@@ -86,7 +87,7 @@ def load_model(record):
     if (
         package.get("version") != record["version"]
         or package.get("horizon_hours") != HORIZON_HOURS
-        or package.get("feature_columns") != FEATURE_COLUMNS
+        or package.get("feature_columns") != record["feature_columns"]
     ):
         raise HTTPException(
             503,
@@ -99,43 +100,31 @@ def train_and_persist(conn, kind: str, incumbent_record=None):
     all_data = db.observations(conn)
     simulated_count = int(all_data["is_simulated"].sum())
 
-    # El entrenamiento inicial se basa únicamente en el dataset histórico UCI.
-    # El reentrenamiento sí incorpora las mediciones nuevas registradas en la UI.
-    if kind == "initial":
-        data = all_data.loc[~all_data["is_simulated"]].copy()
-        incumbent = None
-    else:
-        data = all_data.copy()
-        incumbent = load_model(incumbent_record)
-
+    data = all_data.copy()
     if data.empty:
-        raise ValueError("No hay observaciones históricas para entrenar.")
-
-    run_id = db.create_run(
-        conn,
-        kind,
-        "historical" if kind == "initial" else "simulation",
-        PARAMETERS,
-        len(data),
-        simulated_count,
-    )
-
-    compatible = True
-    if kind == "retrain":
-        prior = conn.execute(
-            "SELECT kind, split_metadata FROM training_runs WHERE id = %s",
-            (incumbent_record["training_run_id"],),
-        ).fetchone()
-        protocol = (prior["split_metadata"] or {}).get("protocol")
-        compatible = (
-            (prior["kind"] == "initial" and protocol == "70_15_15_chronological_with_6h_gap")
-            or (prior["kind"] == "retrain" and protocol == RETRAIN_PROTOCOL)
-        )
-    model, origins, metrics, metadata, comparison = train(
-        data, incumbent=incumbent, incumbent_compatible=compatible
-    )
-    is_active = kind == "initial" or bool(comparison["promoted"])
-    is_demo = kind == "retrain"
+        raise ValueError('No hay observaciones para entrenar.')
+    if conn.execute("SELECT count(*) AS n FROM import_issues WHERE status='pending'").fetchone()['n']:
+        raise ValueError('Finaliza las revisiones de datos antes de entrenar.')
+    incumbent = load_model(incumbent_record) if incumbent_record else None
+    reference = None
+    frozen = None
+    previous_end = None
+    if incumbent_record:
+        prior = conn.execute("SELECT id,split_metadata FROM training_runs WHERE kind='initial' AND status='succeeded' ORDER BY id LIMIT 1").fetchone()
+        if not prior:
+            raise ValueError("Falta el entrenamiento inicial V2.")
+        reference = prior['split_metadata']
+        if reference.get('protocol') != RETRAIN_PROTOCOL:
+            raise ValueError('Usa una base de datos nueva de V2.')
+        frozen = db.reference_rows(conn, prior['id'])
+        previous_end = incumbent_record['training_target_end']
+    run_id = db.create_run(conn, kind, 'simulation' if simulated_count else 'historical', {}, len(data), simulated_count)
+    model, origins, metrics, metadata, comparison = train(data, incumbent, reference, previous_end, frozen)
+    algorithm = metadata['algorithm']
+    columns = metadata['feature_columns']
+    parameters = metadata['model_parameters']
+    is_active = kind == 'initial' or comparison['promoted']
+    is_demo = bool(simulated_count)
 
     version = (
         "wanliu-6h-"
@@ -152,9 +141,9 @@ def train_and_persist(conn, kind: str, incumbent_record=None):
         "model": model,
         "version": version,
         "horizon_hours": HORIZON_HOURS,
-        "feature_columns": FEATURE_COLUMNS,
-        "algorithm": ALGORITHM,
-        "parameters": PARAMETERS,
+        "feature_columns": columns,
+        "algorithm": algorithm,
+        "parameters": parameters,
         "metrics": metrics,
         "split_metadata": metadata,
         "is_demo": is_demo,
@@ -169,9 +158,9 @@ def train_and_persist(conn, kind: str, incumbent_record=None):
             conn=conn,
             run_id=run_id,
             version=version,
-            algorithm=ALGORITHM,
+            algorithm=algorithm,
             artifact_path=artifact_path.relative_to(db.ROOT).as_posix(),
-            feature_columns=FEATURE_COLUMNS,
+            feature_columns=columns,
             active=is_active,
             is_demo=is_demo,
             training_target_end=metadata["training_target_end"],
@@ -184,29 +173,8 @@ def train_and_persist(conn, kind: str, incumbent_record=None):
     finally:
         temporary_path.unlink(missing_ok=True)
 
-    if kind == "initial":
-        note = (
-            "Modelo inicial entrenado con el histórico UCI de Wanliu. "
-            "La prueba temporal se mantuvo separada del ajuste."
-        )
-        status = "trained"
-    elif is_active:
-        note = (
-            comparison["promotion_reason"] +
-            f" Ejemplos nuevos usados en el ajuste: {metadata['new_training_examples']}. "
-            "No constituye validación de rendimiento futuro con datos reales."
-        )
-        status = "promoted"
-    else:
-        note = comparison.get("promotion_reason") or (
-            "El candidato no cumplió los criterios de mejora."
-        )
-        note += (
-            f" Ejemplos nuevos usados en el ajuste: "
-            f"{metadata.get('new_training_examples', 0)}. "
-            "La evaluación es demostrativa. Se conserva el modelo activo anterior."
-        )
-        status = "not_promoted"
+    status = 'trained' if kind == 'initial' else 'promoted' if is_active else 'not_promoted'
+    note = 'Modelo inicial entrenado desde PostgreSQL.' if kind == 'initial' else comparison['promotion_reason'] + f" Ejemplos nuevos de ajuste: {metadata['new_training_examples']}. Comparación retrospectiva."
 
     return {
         "status": status,
@@ -217,7 +185,7 @@ def train_and_persist(conn, kind: str, incumbent_record=None):
         "is_demo": is_demo,
         "observations": int(len(data)),
         "simulated_observations": simulated_count,
-        "feature_count": len(FEATURE_COLUMNS),
+        "feature_count": len(columns),
         "split": metadata,
         "metrics": metrics,
         "baseline_metrics": metadata.get("baseline_metrics", {}),
@@ -232,6 +200,7 @@ def state():
         counts = conn.execute(
             """SELECT
                    count(*) AS observations,
+                   count(*) FILTER (WHERE source='manual') AS manual,
                    count(*) FILTER (WHERE NOT is_simulated) AS historical,
                    count(*) FILTER (WHERE is_simulated) AS simulated
                FROM observations"""
@@ -244,47 +213,68 @@ def state():
             "horizon_hours": HORIZON_HOURS if model else None,
             "is_demo": model["is_demo"] if model else False,
             "next_expected_observed_at": db.next_time(conn),
+            "pending_issues": conn.execute("SELECT count(*) AS n FROM import_issues WHERE status='pending'").fetchone()["n"],
             **counts,
         }
 
 
-@app.post("/train-initial")
-def initial_training(file: UploadFile | None = File(default=None)):
+@app.post('/datasets/upload')
+def upload_dataset(file: UploadFile = File(...)):
     with db.connect() as conn:
         db.lock(conn)
-
-        if db.current_model(conn):
-            raise HTTPException(409, "Ya existe un modelo de seis horas activo.")
-
-        counts = conn.execute(
-            """SELECT
-                   count(*) FILTER (WHERE NOT is_simulated) AS historical,
-                   count(*) FILTER (WHERE is_simulated) AS simulated
-               FROM observations"""
-        ).fetchone()
-
-        if counts["historical"] == 0:
-            if file is None:
-                raise HTTPException(
-                    422,
-                    "Selecciona el CSV histórico de Wanliu para importarlo y entrenar.",
-                )
-            try:
-                frame = parse_historical(read_csv(file, 5_000_000))
-            except (ValueError, TypeError) as exc:
-                raise HTTPException(422, str(exc)) from exc
-            db.import_historical(conn, frame, Path(file.filename).name)
-        elif file is not None:
-            raise HTTPException(
-                409,
-                "Ya existe un dataset histórico en PostgreSQL. "
-                "El entrenamiento utilizará esos registros para evitar duplicarlos.",
-            )
-
         try:
-            return train_and_persist(conn, "initial")
-        except ValueError as exc:
+            return quality.upload_csv(conn, read_csv(file, 10_000_000), Path(file.filename).name)
+        except (ValueError, UnicodeError) as exc:
             raise HTTPException(422, str(exc)) from exc
+
+
+@app.get('/datasets/uploads')
+def uploads():
+    with db.connect() as conn:
+        db.lock(conn)
+        return [quality.upload_summary(conn, row['id']) for row in conn.execute('SELECT id FROM data_uploads ORDER BY id DESC').fetchall()]
+
+
+@app.get('/datasets/{upload_id}/issues')
+def issues(upload_id: int, offset: int = Query(0, ge=0), limit: int = Query(10, ge=1, le=50)):
+    with db.connect() as conn:
+        return conn.execute("SELECT * FROM import_issues WHERE upload_id=%s AND status='pending' ORDER BY id LIMIT %s OFFSET %s", (upload_id,limit,offset)).fetchall()
+
+
+@app.post('/datasets/{upload_id}/resolve')
+def resolve(upload_id: int, review: ReviewRequest):
+    payload = review.model_dump()
+    action = review.action
+    if action not in ('auto','accept','replace','discard'):
+        raise HTTPException(422,'Acción inválida.')
+    with db.connect() as conn:
+        db.lock(conn)
+        try:
+            if payload.get('id') is None:
+                if action != 'auto':
+                    raise ValueError('Selecciona una incidencia.')
+                rows = conn.execute("SELECT * FROM import_issues WHERE upload_id=%s AND status='pending' ORDER BY id", (upload_id,)).fetchall()
+            else:
+                rows = conn.execute('SELECT * FROM import_issues WHERE upload_id=%s AND id=%s', (upload_id,payload['id'])).fetchall()
+                if not rows:
+                    raise ValueError('Incidencia inexistente.')
+            for row in rows:
+                quality.resolve_issue(conn, row, action, payload.get('corrections'))
+            return quality.upload_summary(conn, upload_id)
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+
+
+@app.post('/train-initial')
+def initial_training():
+    with db.connect() as conn:
+        db.lock(conn)
+        if db.current_model(conn):
+            raise HTTPException(409, 'Ya existe un modelo activo.')
+        try:
+            return train_and_persist(conn, 'initial')
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
 
 
 @app.post("/predict")
@@ -310,7 +300,8 @@ def predict(observation: Observation):
         input_data = {
             "observed_at": observed_at.isoformat(),
             **observation.model_dump(),
-            "is_simulated": True,
+            "is_simulated": observation.is_simulated,
+            "features": {key: db.clean(value) for key,value in prediction_features(history).iloc[0].items()},
         }
 
         prediction_run_id = conn.execute(
@@ -360,6 +351,7 @@ def prediction_history(limit: int = Query(30, ge=1, le=100)):
                    r.pm25_predicted,
                    target.pm25 AS observed_pm25,
                    target.is_simulated AS observed_is_simulated,
+                   r.validated_at,
                    CASE
                        WHEN target.pm25 IS NOT NULL
                        THEN abs(target.pm25 - r.pm25_predicted)
@@ -390,6 +382,23 @@ def prediction_history(limit: int = Query(30, ge=1, le=100)):
             item["absolute_error"] = item.pop("absolute_error")
             result.append(item)
         return result
+
+
+@app.post('/predictions/{prediction_id}/confirm')
+def confirm_prediction(prediction_id: int, confirmation: ResultConfirmation | None = None):
+    with db.connect() as conn:
+        db.lock(conn)
+        row = conn.execute("SELECT r.target_at,o.pm25 FROM prediction_results r JOIN observations o ON o.observed_at=r.target_at WHERE r.prediction_run_id=%s AND r.horizon=6", (prediction_id,)).fetchone()
+        if not row or row['pm25'] is None:
+            raise HTTPException(409,'Todavía no hay una medición de la hora objetivo.')
+        if confirmation and confirmation.expected_pm25 != row['pm25']:
+            raise HTTPException(409,'La medición cambió. Actualiza el historial antes de confirmar.')
+        actual = row['pm25'] if confirmation is None else confirmation.pm25
+        if actual != row['pm25']:
+            conn.execute('UPDATE observations SET pm25=%s WHERE observed_at=%s', (actual,row['target_at']))
+            conn.execute('UPDATE prediction_results SET validated_at=NULL WHERE target_at=%s', (row['target_at'],))
+        conn.execute('UPDATE prediction_results SET validated_at=NOW() WHERE prediction_run_id=%s AND horizon=6', (prediction_id,))
+        return {'observed_pm25':actual,'validated':True}
 
 
 @app.get("/metrics")
